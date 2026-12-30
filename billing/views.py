@@ -1,5 +1,6 @@
 import requests
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 from datetime import timedelta
 from rest_framework.views import APIView
@@ -12,68 +13,62 @@ from .services import get_plan_limits, check_contact_limit, check_channel_limit,
 from automation.models import Contact, ChannelConnection, AutomationFlow
 
 
+def is_member(user, business_id):
+    return user.business_memberships.filter(business_id=business_id, is_active=True).exists()
+
+
 class PaystackVerifyView(APIView):
+    """
+    Turn on the plan a customer paid for.
+
+    The plan, business and price come from the transaction saved before payment,
+    never from the browser, so nobody can pay for one plan and receive another.
+    """
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
         reference = request.data.get("reference")
-        business_id = request.data.get("business_id")
-        plan_selected = request.data.get("plan")
-        billing_cycle = request.data.get("billing_cycle", "monthly")
+        if not reference:
+            return Response({"error": "reference is required"}, status=400)
 
-        if not all([reference, business_id, plan_selected]):
-            return Response({"error": "reference, business_id, and plan are required"}, status=400)
+        tx = Transaction.objects.filter(reference=reference).first()
+        if not tx or not is_member(request.user, tx.business_id):
+            return Response({"error": "Payment not found"}, status=404)
 
-        if plan_selected not in PLANS or plan_selected == 'free':
-            return Response({"error": "Invalid plan"}, status=400)
+        if tx.status != 'success':
+            headers = {"Authorization": f"Bearer {settings.PAYSTACK_SECRET_KEY}"}
+            try:
+                res = requests.get(
+                    f"https://api.paystack.co/transaction/verify/{tx.reference}", headers=headers, timeout=15
+                ).json()
+            except (requests.RequestException, ValueError):
+                return Response({"error": "We could not reach Paystack. Please refresh this page."}, status=502)
 
-        if billing_cycle not in ('monthly', 'annual'):
-            return Response({"error": "billing_cycle must be monthly or annual"}, status=400)
+            data = res.get('data') or {}
+            if not res.get('status') or data.get('status') != 'success':
+                return Response({"error": f"Payment not successful (status: {data.get('status', 'unknown')})"}, status=400)
+            if data.get('currency') != 'NGN' or data.get('amount', 0) < tx.amount * 100:
+                return Response({"error": "The amount paid does not match this plan. Please contact support."}, status=400)
 
-        headers = {"Authorization": f"Bearer {settings.PAYSTACK_SECRET_KEY}"}
-        url = f"https://api.paystack.co/transaction/verify/{reference}"
+        with transaction.atomic():
+            tx = Transaction.objects.select_for_update().get(pk=tx.pk)
+            sub, _ = Subscription.objects.get_or_create(business_id=tx.business_id)
+            # Opening this page twice must not add a second period.
+            if tx.status != 'success':
+                tx.status = 'success'
+                tx.save(update_fields=["status"])
+                sub.plan = tx.plan_type
+                sub.billing_cycle = tx.billing_cycle
+                sub.expires_at = timezone.now() + timedelta(days=365 if tx.billing_cycle == 'annual' else 30)
+                sub.is_active = True
+                sub.save()
 
-        try:
-            res = requests.get(url, headers=headers, timeout=15).json()
-        except requests.RequestException as e:
-            return Response({"error": f"Paystack verification request failed: {str(e)}"}, status=502)
-        except ValueError as e:
-            return Response({"error": f"Invalid response from Paystack: {str(e)}"}, status=502)
-
-        if not res.get('status'):
-            msg = res.get('message', 'Paystack verification returned false')
-            return Response({"error": msg}, status=400)
-
-        data = res.get('data', {})
-        if data.get('status') != 'success':
-            return Response({"error": f"Payment not successful (status: {data.get('status')})"}, status=400)
-
-        try:
-            Transaction.objects.create(
-                business_id=business_id,
-                reference=reference,
-                amount=data['amount'] / 100,
-                plan_type=plan_selected,
-                billing_cycle=billing_cycle,
-                status='success'
-            )
-
-            sub, _ = Subscription.objects.get_or_create(business_id=business_id)
-            sub.plan = plan_selected
-            sub.billing_cycle = billing_cycle
-            days = 365 if billing_cycle == 'annual' else 30
-            sub.expires_at = timezone.now() + timedelta(days=days)
-            sub.is_active = True
-            sub.save()
-
-            return Response({
-                "status": "Subscription updated successfully!",
-                "plan": plan_selected,
-                "billing_cycle": billing_cycle,
-                "expires_at": sub.expires_at.isoformat(),
-            })
-        except Exception as e:
-            return Response({"error": f"Failed to save subscription: {str(e)}"}, status=500)
+        return Response({
+            "status": "Subscription updated successfully!",
+            "plan": sub.plan,
+            "billing_cycle": sub.billing_cycle,
+            "expires_at": sub.expires_at.isoformat() if sub.expires_at else None,
+        })
 
 
 class SubscriptionView(APIView):
@@ -86,6 +81,8 @@ class SubscriptionView(APIView):
             if not membership:
                 return Response({"error": "No business found"}, status=404)
             business_id = membership.business_id
+        elif not is_member(request.user, business_id):
+            return Response({"error": "Business not found"}, status=404)
 
         sub = Subscription.objects.filter(business_id=business_id).first()
         if not sub:
@@ -129,6 +126,9 @@ class InitializePaymentView(APIView):
 
         if not all([business_id, plan]):
             return Response({"error": "business_id and plan are required"}, status=400)
+
+        if not is_member(request.user, business_id):
+            return Response({"error": "Business not found"}, status=404)
 
         if plan not in PLANS or plan == 'free':
             return Response({"error": "Invalid plan"}, status=400)

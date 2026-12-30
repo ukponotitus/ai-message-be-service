@@ -1,3 +1,4 @@
+import requests
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status, permissions
@@ -82,7 +83,12 @@ class ConversationReplyView(APIView):
         if channel and channel.channel_type == "whatsapp" and conv.contact.phone:
             from .services import send_whatsapp_message
             business = Business.objects.get(id=business_id)
-            send_whatsapp_message(business, conv.contact.phone, content)
+            try:
+                send_whatsapp_message(business, conv.contact.phone, content)
+            except requests.RequestException:
+                msg.status = "failed"
+                msg.save(update_fields=["status"])
+                return Response({"error": "WhatsApp did not accept this message. Check your WhatsApp connection."}, status=502)
 
         return Response(MessageSerializer(msg).data, status=201)
 

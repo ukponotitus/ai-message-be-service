@@ -333,37 +333,28 @@ class ChannelConnectionConnectSerializer(serializers.Serializer):
     access_token = serializers.CharField(required=False, allow_blank=True)
 
     def create(self, validated_data):
-        business_id = self.context["business_id"]
-        channel_type = validated_data["channel"]
-        phone_number_id = validated_data.get("phone_number_id", "")
-        access_token = validated_data.get("access_token", "")
-
+        from rest_framework.exceptions import ValidationError
         from billing.services import check_channel_limit
-        from automation.models import Business
-        business = Business.objects.get(id=business_id)
-        ok, used, limit = check_channel_limit(business)
-        if not ok:
-            from rest_framework.exceptions import ValidationError
-            raise ValidationError(f"Channel limit reached ({used}/{limit}). Upgrade your plan to add more channels.")
+        from .services import connect_whatsapp
 
-        channel, _ = ChannelConnection.objects.get_or_create(
-            business_id=business_id,
-            channel_type=channel_type,
-            defaults={
-                "name": channel_type.title(),
-                "status": "active",
-                "phone_number_id": phone_number_id,
-                "access_token": access_token,
-            },
-        )
-        if phone_number_id:
-            channel.phone_number_id = phone_number_id
-        if access_token:
-            channel.access_token = access_token
-        if phone_number_id or access_token:
-            channel.status = "active"
-            channel.save(update_fields=["phone_number_id", "access_token", "status"])
-        return channel
+        if validated_data["channel"] != "whatsapp":
+            raise ValidationError({"error": "This channel is coming soon. WhatsApp works today."})
+
+        phone_number_id = validated_data.get("phone_number_id", "").strip()
+        access_token = validated_data.get("access_token", "").strip()
+        if not phone_number_id or not access_token:
+            raise ValidationError({"error": "Enter both the Phone Number ID and the access token."})
+
+        business = Business.objects.get(id=self.context["business_id"])
+        already_counted = business.channels.filter(channel_type="whatsapp", is_active=True).exists()
+        ok, used, limit = check_channel_limit(business)
+        if not ok and not already_counted:
+            raise ValidationError({"error": f"Channel limit reached ({used}/{limit}). Upgrade your plan to add more channels."})
+
+        try:
+            return connect_whatsapp(business, phone_number_id, access_token)
+        except ValueError as e:
+            raise ValidationError({"error": str(e)})
 
 
 class ContactFrontendSerializer(serializers.ModelSerializer):

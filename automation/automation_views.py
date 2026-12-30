@@ -238,7 +238,7 @@ class BroadcastSendView(APIView):
                     failed += 1
                     continue
                 try:
-                    send_resend_email(contact.email, subject, broadcast.message_content)
+                    send_resend_email(contact.email, subject, broadcast.message_content).raise_for_status()
                     BroadcastRecipient.objects.create(
                         broadcast=broadcast,
                         contact=contact,

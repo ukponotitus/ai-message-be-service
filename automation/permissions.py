@@ -20,6 +20,11 @@ class HasBusinessAccess(BasePermission):
         if not user or not user.is_authenticated:
             return False
 
+        # Addresses such as /business/<business_id>/ carry the business in the path.
+        path_id = view.kwargs.get("business_id")
+        if path_id and not user.business_memberships.filter(business_id=path_id, is_active=True).exists():
+            return False
+
         query = getattr(request, "query_params", request.GET)
         data = getattr(request, "data", request.POST)
         business_id = query.get("business_id") or data.get("business_id")

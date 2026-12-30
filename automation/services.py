@@ -178,8 +178,42 @@ def get_ai_reply(
     return reply
 
 
+def connect_whatsapp(business: Business, phone_number_id: str, access_token: str = "") -> ChannelConnection:
+    """
+    Save a business's own Meta WhatsApp details.
+
+    The webhook and send_whatsapp_message read them from Business, and the dashboard
+    reads them from ChannelConnection, so both must always be saved together.
+    """
+    if Business.objects.filter(whatsapp_phone_number_id=phone_number_id).exclude(id=business.id).exists():
+        raise ValueError("This Phone Number ID is already connected to another business.")
+
+    business.whatsapp_phone_number_id = phone_number_id
+    if access_token:
+        business.whatsapp_access_token = access_token
+    business.save(update_fields=["whatsapp_phone_number_id", "whatsapp_access_token"])
+
+    channel = ChannelConnection.objects.filter(business=business, channel_type="whatsapp").first()
+    if not channel:
+        channel = ChannelConnection(business=business, channel_type="whatsapp", name="WhatsApp")
+    channel.phone_number_id = phone_number_id
+    channel.access_token = business.whatsapp_access_token
+    channel.status = "active"
+    channel.is_active = True
+    channel.save()
+    return channel
+
+
+def disconnect_whatsapp(business: Business) -> None:
+    """Stop receiving and sending for this business."""
+    business.whatsapp_phone_number_id = None
+    business.whatsapp_access_token = ""
+    business.save(update_fields=["whatsapp_phone_number_id", "whatsapp_access_token"])
+
+
 def send_whatsapp_message(business: Business, to_number: str, message_text: str) -> requests.Response:
-    url = f"https://graph.facebook.com/v19.0/{business.whatsapp_phone_number_id}/messages"
+    """Send from the business's own WhatsApp number. Raises requests.RequestException if Meta refuses it."""
+    url = f"https://graph.facebook.com/v25.0/{business.whatsapp_phone_number_id}/messages"
     headers = {
         "Authorization": f"Bearer {business.whatsapp_access_token}",
         "Content-Type": "application/json",
@@ -190,7 +224,11 @@ def send_whatsapp_message(business: Business, to_number: str, message_text: str)
         "type": "text",
         "text": {"body": message_text},
     }
-    return requests.post(url, headers=headers, json=payload)
+    response = requests.post(url, headers=headers, json=payload, timeout=15)
+    if not response.ok:
+        print(f"WhatsApp send failed for business {business.id}: {response.status_code} {response.text[:300]}")
+    response.raise_for_status()
+    return response
 
 
 def send_resend_email(to_email, subject, content):

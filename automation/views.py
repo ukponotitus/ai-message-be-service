@@ -1,3 +1,4 @@
+import requests
 from django.http import HttpResponse
 from django.conf import settings
 from django.db.models import Q
@@ -7,7 +8,10 @@ from rest_framework import status, permissions
 from rest_framework.permissions import AllowAny
 
 from automation.models import Contact, Business, ChannelConnection, Conversation, Message, CompanyInfo
-from automation.services import get_ai_reply, get_or_create_contact, send_resend_email, send_whatsapp_message
+from automation.services import (
+    connect_whatsapp, disconnect_whatsapp, get_ai_reply, get_or_create_contact,
+    send_resend_email, send_whatsapp_message,
+)
 from automation.permissions import HasBusinessAccess, resolve_business_id
 from billing.services import can_business_send_message
 
@@ -68,9 +72,8 @@ class WebhookView(APIView):
         contact = get_or_create_contact(business, from_number, sender_name)
         
         channel = ChannelConnection.objects.filter(
-            business=business, 
-            channel_type="whatsapp", 
-            phone_number_id=incoming_phone_id
+            business=business,
+            channel_type="whatsapp",
         ).first()
 
         conversation, _ = Conversation.objects.get_or_create(
@@ -98,7 +101,15 @@ class WebhookView(APIView):
 
         ai_reply = get_ai_reply(business, contact, message_text, conversation, channel)
         
-        send_whatsapp_message(business, from_number, ai_reply)
+        try:
+            send_whatsapp_message(business, from_number, ai_reply)
+        except requests.RequestException:
+            # Answer 200 anyway: an error would make Meta send the same message again.
+            last = Message.objects.filter(conversation=conversation, role="assistant").order_by("-id").first()
+            if last:
+                last.status = "failed"
+                last.save(update_fields=["status"])
+            return Response({"status": "send_failed"}, status=200)
 
         return Response({"status": "received"})
 
@@ -156,7 +167,11 @@ class BusinessOnboardView(APIView):
         )
 
         channels = serializer.validated_data.get("channels", [])
+        if business.whatsapp_phone_number_id:
+            connect_whatsapp(business, business.whatsapp_phone_number_id)
         for ch_type in channels:
+            if ch_type == "whatsapp":
+                continue
             ChannelConnection.objects.get_or_create(
                 business=business,
                 channel_type=ch_type,
@@ -217,6 +232,8 @@ class ChannelDetailView(APIView):
         channel.is_active = False
         channel.status = "disconnected"
         channel.save(update_fields=["is_active", "status"])
+        if channel.channel_type == "whatsapp":
+            disconnect_whatsapp(channel.business)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -233,13 +250,8 @@ class ChannelTestView(APIView):
             business = Business.objects.get(id=business_id)
             test_number = request.data.get("test_number", "")
             try:
-                resp = send_whatsapp_message(business, test_number, "Test message from your channel connection.")
-                success = resp.status_code == 201
-                return Response({
-                    "success": success,
-                    "message": "Test message sent" if success else "Failed to send test message",
-                    "status_code": resp.status_code,
-                })
+                send_whatsapp_message(business, test_number, "Test message from your channel connection.")
+                return Response({"success": True, "message": "Test message sent"})
             except Exception as e:
                 return Response({"success": False, "error": str(e)}, status=500)
 

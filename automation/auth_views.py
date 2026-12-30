@@ -163,7 +163,18 @@ class BusinessDetailView(APIView):
             if field in request.data:
                 setattr(business, field, request.data[field])
 
+        # Two businesses without a number must both be saved as "none", because the number is unique.
+        business.whatsapp_phone_number_id = (business.whatsapp_phone_number_id or "").strip() or None
+        phone_number_id = business.whatsapp_phone_number_id
+        if phone_number_id and Business.objects.filter(
+            whatsapp_phone_number_id=phone_number_id
+        ).exclude(id=business.id).exists():
+            return Response({"error": "This Phone Number ID is already connected to another business."}, status=400)
+
         business.save()
+        if phone_number_id and "whatsapp_phone_number_id" in request.data:
+            from .services import connect_whatsapp
+            connect_whatsapp(business, phone_number_id)
         return Response(BusinessDetailSerializer(business).data)
 
 
