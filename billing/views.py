@@ -136,7 +136,9 @@ class InitializePaymentView(APIView):
         if billing_cycle not in ('monthly', 'annual'):
             return Response({"error": "billing_cycle must be monthly or annual"}, status=400)
 
-        from .services import PLAN_PRICES
+        from .services import PLAN_PRICES, PLANS_NOT_FOR_SALE
+        if plan in PLANS_NOT_FOR_SALE:
+            return Response({"error": "This plan is not available yet"}, status=400)
         amount = PLAN_PRICES.get(plan, {}).get(billing_cycle)
         if not amount:
             return Response({"error": "Price not found for this plan/billing_cycle"}, status=400)

@@ -51,6 +51,9 @@ PLAN_PRICES = {
     'advanced': {'monthly': 28000000, 'annual': 280000000},
 }
 
+# Not for sale until its channels work. People who already have a plan keep it.
+PLANS_NOT_FOR_SALE = {'essential'}
+
 def get_plan_limits(plan_name):
     return PLANS.get(plan_name, PLANS['free'])
 
